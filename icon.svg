@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect width="1024" height="1024" fill="#F4F2EC"/>
+  <rect x="96" y="96" width="832" height="832" rx="48" fill="#FCFBF8" stroke="#DFDCD2" stroke-width="10"/>
+  <rect x="760" y="148" width="116" height="14" rx="7" fill="#26639E"/>
+  <text x="512" y="610" text-anchor="middle" fill="#232220" font-family="Songti SC, Noto Serif CJK SC, serif" font-size="440" font-weight="600">词</text>
+  <text x="512" y="795" text-anchor="middle" fill="#26639E" font-family="-apple-system, Helvetica Neue, sans-serif" font-size="74" font-weight="600" letter-spacing="16">LEXIREAD</text>
+</svg>

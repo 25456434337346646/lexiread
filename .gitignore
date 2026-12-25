@@ -1,0 +1,17 @@
+node_modules/
+dist/
+dist-apk/
+.audio_cache/
+.env.local
+.env.*.local
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/keystore.properties
+android/app/src/main/assets/public/
+*.keystore
+*.jks
+*.apk
+*.tsbuildinfo
+.DS_Store
