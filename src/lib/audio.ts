@@ -5,6 +5,8 @@ const AUDIO_CACHE_NAME = 'lexiread-audio-cache-v1';
 
 let sharedAudio: HTMLAudioElement | null = null;
 let lastBlobUrl: string | null = null;
+let activeAudioDone: ((ok: boolean) => void) | null = null;
+let playbackSeq = 0;
 
 // Blacklist macOS novelty/cartoon voices so fallback never picks goofy voices like Albert
 const NOVELTY_VOICES =
@@ -18,6 +20,25 @@ function getPlayer(): HTMLAudioElement {
     sharedAudio = new Audio();
   }
   return sharedAudio;
+}
+
+/** Immediately stop any active or pending pronunciation / sentence playback. */
+export function stopPronunciation(): void {
+  playbackSeq += 1;
+  if (sharedAudio) {
+    sharedAudio.pause();
+    sharedAudio.onplaying = null;
+    sharedAudio.onended = null;
+    sharedAudio.onerror = null;
+  }
+  if (activeAudioDone) {
+    const done = activeAudioDone;
+    activeAudioDone = null;
+    done(true);
+  }
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
 }
 
 function cacheRequestKey(text: string, accent: AccentType): string {
@@ -100,20 +121,28 @@ async function fetchAndCacheAudioBlob(text: string, accent: AccentType): Promise
   return null;
 }
 
-async function playAudioSrc(src: string, loadTimeoutMs = 6000): Promise<boolean> {
+async function playAudioSrc(src: string, seq: number, loadTimeoutMs = 6000): Promise<boolean> {
+  if (seq !== playbackSeq) return true;
   const player = getPlayer();
   player.pause();
+  if (activeAudioDone) {
+    const prev = activeAudioDone;
+    activeAudioDone = null;
+    prev(true);
+  }
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const done = (ok: boolean) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
+      if (activeAudioDone === done) activeAudioDone = null;
       player.onplaying = null;
       player.onended = null;
       player.onerror = null;
       resolve(ok);
     };
+    activeAudioDone = done;
     const timer = window.setTimeout(() => {
       player.pause();
       done(false);
@@ -126,8 +155,14 @@ async function playAudioSrc(src: string, loadTimeoutMs = 6000): Promise<boolean>
   });
 }
 
-async function playCachedOrRemote(text: string, accent: AccentType, loadTimeoutMs: number): Promise<boolean> {
+async function playCachedOrRemote(
+  text: string,
+  accent: AccentType,
+  seq: number,
+  loadTimeoutMs: number
+): Promise<boolean> {
   const blob = await fetchAndCacheAudioBlob(text, accent);
+  if (seq !== playbackSeq) return true;
   if (blob) {
     if (lastBlobUrl) {
       URL.revokeObjectURL(lastBlobUrl);
@@ -135,35 +170,40 @@ async function playCachedOrRemote(text: string, accent: AccentType, loadTimeoutM
     }
     const url = URL.createObjectURL(blob);
     lastBlobUrl = url;
-    const ok = await playAudioSrc(url, loadTimeoutMs);
+    const ok = await playAudioSrc(url, seq, loadTimeoutMs);
     if (ok) return true;
   }
+  if (seq !== playbackSeq) return true;
   // Direct URL fallback on native if blob decoding ever fails
   if (Capacitor.isNativePlatform()) {
     const typeNum = accent === 'uk' ? 1 : 2;
     const direct = `https://dict.youdao.com/dictvoice?audio=${encodeURIComponent(text)}&type=${typeNum}`;
-    return playAudioSrc(direct, loadTimeoutMs);
+    return playAudioSrc(direct, seq, loadTimeoutMs);
   }
   return false;
 }
 
 /**
- * Play UK (en-GB) or US (en-US) pronunciation strictly on explicit button tap.
+ * Play UK (en-GB) or US (en-US) pronunciation.
  * Persists downloaded MP3/WAV clips into Cache API for instant offline replay!
  */
 export async function playPronunciation(word: string, accent: AccentType): Promise<void> {
   const clean = (word || '').trim();
   if (!clean) return;
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-  const ok = await playCachedOrRemote(clean.toLowerCase(), accent, 5500);
+  stopPronunciation();
+  const seq = playbackSeq;
+  const ok = await playCachedOrRemote(clean.toLowerCase(), accent, seq, 5500);
+  if (seq !== playbackSeq) return;
   if (!ok) speakFallback(clean, accent);
 }
 
 export async function speakSentence(text: string, accent: AccentType): Promise<void> {
   const clean = (text || '').trim();
   if (!clean) return;
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-  const ok = await playCachedOrRemote(clean, accent, 8000);
+  stopPronunciation();
+  const seq = playbackSeq;
+  const ok = await playCachedOrRemote(clean, accent, seq, 8000);
+  if (seq !== playbackSeq) return;
   if (!ok) speakFallback(clean, accent);
 }
 
@@ -175,6 +215,16 @@ export async function countCachedAudioClips(): Promise<number> {
     return keys.length;
   } catch {
     return 0;
+  }
+}
+
+export async function clearCachedAudioClips(): Promise<void> {
+  try {
+    if ('caches' in window) {
+      await caches.delete(AUDIO_CACHE_NAME);
+    }
+  } catch {
+    // ignore Cache API errors
   }
 }
 

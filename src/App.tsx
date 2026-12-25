@@ -6,25 +6,31 @@ import { ReaderView } from './components/ReaderView';
 import { SettingsSheet } from './components/SettingsSheet';
 import { ShelfView } from './components/ShelfView';
 import { VocabNotebook } from './components/VocabNotebook';
+import { consumeTopBackHandler } from './lib/backHandler';
 import {
   deleteBook,
+  deleteCategoryAndClearBooks,
   getAllMastery,
   listBooks,
+  loadCategories,
   loadReadingStats,
   loadSettings,
   recordReadingMinute,
   saveBook,
   saveBookWithChapters,
+  saveCategories,
   saveChapterAnnotations,
   saveMastery,
   saveMasteryBatch,
   saveSettings,
+  updateBookCategory,
 } from './lib/db';
 import { dictService } from './lib/dict';
 import { decodeTextBytes, parseDocxFile, parseHtmlFile, parseMarkdownTextToBook } from './lib/docParsers';
 import { parseEpubFile } from './lib/epubParser';
 import {
   DEFAULT_SETTINGS,
+  type BookCategory,
   type BookRecord,
   type ChapterRecord,
   type MasteryStatus,
@@ -48,6 +54,8 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>('shelf');
   const [prevScreen, setPrevScreen] = useState<Screen>('shelf');
   const [books, setBooks] = useState<BookRecord[]>([]);
+  const [categories, setCategories] = useState<BookCategory[]>([]);
+  const [activeCategoryId, setActiveCategoryId] = useState<string>('all');
   const [activeBook, setActiveBook] = useState<BookRecord | null>(null);
   const [masteryMap, setMasteryMap] = useState<Record<string, WordMasteryRecord>>({});
   const [settings, setSettings] = useState<ReaderSettings>(DEFAULT_SETTINGS);
@@ -58,12 +66,13 @@ export default function App() {
 
   useEffect(() => {
     dictService.ensureLoaded().catch(() => {});
-    Promise.all([listBooks(), getAllMastery(), loadSettings(), loadReadingStats()]).then(
-      ([b, m, s, st]) => {
+    Promise.all([listBooks(), getAllMastery(), loadSettings(), loadReadingStats(), loadCategories()]).then(
+      ([b, m, s, st, cats]) => {
         setBooks(b);
         setMasteryMap(m);
         setSettings(s);
         setStats(st);
+        setCategories(cats);
       }
     );
   }, []);
@@ -96,11 +105,9 @@ export default function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     const handle = CapApp.addListener('backButton', () => {
-      if (pendingImport) {
-        setPendingImport(null);
-      } else if (settingsOpen) {
-        setSettingsOpen(false);
-      } else if (screen === 'vocab') {
+      // Close topmost open overlay/sheet/drawer first before leaving current screen
+      if (consumeTopBackHandler()) return;
+      if (screen === 'vocab') {
         setScreen(prevScreen);
       } else if (screen === 'reader') {
         setScreen('shelf');
@@ -111,19 +118,59 @@ export default function App() {
     return () => {
       handle.then((h) => h.remove());
     };
-  }, [pendingImport, prevScreen, screen, settingsOpen]);
+  }, [prevScreen, screen]);
 
   const handleUpdateSettings = useCallback((next: ReaderSettings) => {
     setSettings(next);
     saveSettings(next).catch(() => {});
   }, []);
 
-  const commitImportedBook = useCallback(async (book: BookRecord, chapters: ChapterRecord[]) => {
-    await saveBookWithChapters(book, chapters);
-    const nextBooks = await listBooks();
-    setBooks(nextBooks);
-    setActiveBook(book);
-    setScreen('reader');
+  const targetImportCategoryId =
+    activeCategoryId !== 'all' &&
+    activeCategoryId !== 'uncategorized' &&
+    categories.some((c) => c.id === activeCategoryId)
+      ? activeCategoryId
+      : undefined;
+
+  const commitImportedBook = useCallback(
+    async (book: BookRecord, chapters: ChapterRecord[]) => {
+      const bookToSave: BookRecord =
+        !book.categoryId && targetImportCategoryId ? { ...book, categoryId: targetImportCategoryId } : book;
+      await saveBookWithChapters(bookToSave, chapters);
+      const nextBooks = await listBooks();
+      setBooks(nextBooks);
+      setActiveBook(bookToSave);
+      setScreen('reader');
+    },
+    [targetImportCategoryId]
+  );
+
+  const handleSaveCategories = useCallback(async (next: BookCategory[]) => {
+    const saved = await saveCategories(next);
+    setCategories(saved);
+  }, []);
+
+  const handleDeleteCategory = useCallback(
+    async (categoryId: string) => {
+      const { categories: nextCats, books: nextBooks } = await deleteCategoryAndClearBooks(categoryId);
+      setCategories(nextCats);
+      setBooks(nextBooks);
+      setActiveCategoryId((cur) => (cur === categoryId ? 'all' : cur));
+      setActiveBook((cur) => {
+        if (!cur || cur.categoryId !== categoryId) return cur;
+        const copy = { ...cur };
+        delete copy.categoryId;
+        return copy;
+      });
+    },
+    []
+  );
+
+  const handleMoveBookCategory = useCallback(async (bookId: string, categoryId: string | undefined) => {
+    const updated = await updateBookCategory(bookId, categoryId);
+    if (!updated) return;
+    setBooks((prev) => prev.map((b) => (b.id === bookId ? updated : b)));
+    setActiveBook((cur) => (cur?.id === bookId ? updated : cur));
   }, []);
 
   const handleImportBundle = async (file: File) => {
@@ -150,6 +197,7 @@ export default function App() {
         title: obj.title || file.name.replace(/\.json$/i, ''),
         author: obj.author || '未知作者',
         format: 'bundle',
+        ...(targetImportCategoryId ? { categoryId: targetImportCategoryId } : {}),
         chapterCount: chapters.length,
         toc: chapters.map((c) => ({ seq: c.seq, title: c.title, charCount: c.charCount })),
         source: 'epub',
@@ -238,6 +286,9 @@ export default function App() {
         title: d.title || '本地书目',
         author: d.author || '未知作者',
         format: 'epub',
+        ...(existing?.categoryId || targetImportCategoryId
+          ? { categoryId: existing?.categoryId || targetImportCategoryId }
+          : {}),
         chapterCount: d.chapterCount,
         toc: d.toc.map((t: { seq: number; title: string; char_count: number }) => ({
           seq: t.seq,
@@ -358,9 +409,10 @@ export default function App() {
   );
 
   const handleProgressImported = useCallback(() => {
-    Promise.all([listBooks(), getAllMastery()]).then(([b, m]) => {
+    Promise.all([listBooks(), getAllMastery(), loadCategories()]).then(([b, m, cats]) => {
       setBooks(b);
       setMasteryMap(m);
+      setCategories(cats);
     });
   }, []);
 
@@ -369,9 +421,15 @@ export default function App() {
       {screen === 'shelf' && (
         <ShelfView
           books={books}
+          categories={categories}
+          activeCategoryId={activeCategoryId}
           masteryMap={masteryMap}
           stats={stats}
           importingMsg={importingMsg}
+          onSelectCategory={setActiveCategoryId}
+          onSaveCategories={handleSaveCategories}
+          onDeleteCategory={handleDeleteCategory}
+          onMoveBookCategory={handleMoveBookCategory}
           onSelectDocumentFile={handleSelectDocumentFile}
           onOpenPasteImport={() => setPendingImport({ kind: 'paste' })}
           onImportBundle={handleImportBundle}
@@ -426,6 +484,7 @@ export default function App() {
 
       <SettingsSheet
         open={settingsOpen}
+        openContext={screen === 'reader' ? 'reader' : 'shelf'}
         settings={settings}
         onChange={handleUpdateSettings}
         onProgressImported={handleProgressImported}

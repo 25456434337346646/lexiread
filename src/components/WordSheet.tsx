@@ -1,27 +1,48 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Star, Volume2, X } from 'lucide-react';
 import { playPronunciation, speakSentence } from '../lib/audio';
+import { useBackHandler } from '../lib/backHandler';
 import type { AccentType, MasteryStatus, VocabAnnotation } from '../lib/types';
 
 interface Props {
   annot: VocabAnnotation | null;
   status: MasteryStatus;
   seenCount: number;
+  externalPlaying?: AccentType | null;
   onClose: () => void;
   onSetStatus: (lemma: string, next: MasteryStatus) => void;
 }
 
-export function WordSheet({ annot, status, seenCount, onClose, onSetStatus }: Props) {
+export function WordSheet({ annot, status, seenCount, externalPlaying, onClose, onSetStatus }: Props) {
   const [playing, setPlaying] = useState<string | null>(null);
+  const [dragY, setDragY] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const dragStartYRef = useRef(0);
+  const dragStartTimeRef = useRef(0);
+  const canDragRef = useRef(false);
+  const startedOnHandleRef = useRef(false);
+
+  useBackHandler(Boolean(annot), onClose);
+
+  useEffect(() => {
+    setPlaying(null);
+    setDragY(0);
+    setIsDragging(false);
+    canDragRef.current = false;
+  }, [annot]);
 
   if (!annot) return null;
+
+  const activePlaying = playing ?? externalPlaying ?? null;
 
   const handlePlay = async (accent: AccentType) => {
     setPlaying(accent);
     try {
       await playPronunciation(annot.lemma, accent);
     } finally {
-      setPlaying(null);
+      setPlaying((cur) => (cur === accent ? null : cur));
     }
   };
 
@@ -33,14 +54,83 @@ export function WordSheet({ annot, status, seenCount, onClose, onSetStatus }: Pr
     onSetStatus(annot.lemma, status === 'starred' ? 'learning' : 'starred');
   };
 
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const target = e.target as HTMLElement | null;
+    const onHandle = Boolean(target?.closest('.sheet-handle-bar, .sheet-word-head'));
+    startedOnHandleRef.current = onHandle;
+    const atScrollTop = !bodyRef.current || bodyRef.current.scrollTop <= 0;
+    canDragRef.current = onHandle || atScrollTop;
+    dragStartYRef.current = e.touches[0].clientY;
+    dragStartTimeRef.current = Date.now();
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!canDragRef.current || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - dragStartYRef.current;
+    if (dy <= 0) {
+      if (!isDragging) {
+        canDragRef.current = false;
+      } else {
+        setDragY(0);
+      }
+      return;
+    }
+    if (!startedOnHandleRef.current && bodyRef.current && bodyRef.current.scrollTop > 0) {
+      canDragRef.current = false;
+      return;
+    }
+    if (dy > 6) {
+      setIsDragging(true);
+      setDragY(dy);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    canDragRef.current = false;
+    if (!isDragging) return;
+    const dt = Math.max(1, Date.now() - dragStartTimeRef.current);
+    const vy = dragY / dt;
+    const shouldDismiss = dragY > 72 || (dragY > 32 && vy > 0.45);
+    setIsDragging(false);
+    setDragY(0);
+    if (shouldDismiss) {
+      onClose();
+    }
+  };
+
+  const backdropStyle =
+    dragY > 0
+      ? { opacity: Math.max(0.25, 1 - dragY / 360), transition: isDragging ? 'none' : 'opacity 180ms ease' }
+      : undefined;
+
+  const panelStyle: React.CSSProperties | undefined =
+    dragY > 0
+      ? {
+          transform: `translateY(${dragY}px)`,
+          transition: isDragging ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+        }
+      : undefined;
+
   return (
-    <div className="sheet-backdrop" onClick={onClose}>
-      <div className="sheet-panel" role="dialog" aria-modal="true" aria-label={annot.lemma} onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-handle-bar">
+    <div className="sheet-backdrop" style={backdropStyle} onClick={onClose}>
+      <div
+        className="sheet-panel"
+        style={panelStyle}
+        role="dialog"
+        aria-modal="true"
+        aria-label={annot.lemma}
+        onClick={(e) => e.stopPropagation()}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+      >
+        <div className="sheet-handle-bar" style={{ touchAction: 'none' }}>
           <div className="sheet-handle" />
         </div>
 
-        <div className="sheet-body">
+        <div ref={bodyRef} className="sheet-body" style={{ overscrollBehavior: 'contain' }}>
           <div className="sheet-word-head">
             <div>
               <div className="sheet-word-title">{annot.lemma}</div>
@@ -55,7 +145,7 @@ export function WordSheet({ annot, status, seenCount, onClose, onSetStatus }: Pr
               <div className="audio-btns">
                 <button
                   type="button"
-                  className={`audio-btn ${playing === 'uk' ? 'playing' : ''}`}
+                  className={`audio-btn ${activePlaying === 'uk' ? 'playing' : ''}`}
                   onClick={() => handlePlay('uk')}
                   aria-label="英式发音"
                 >
@@ -63,7 +153,7 @@ export function WordSheet({ annot, status, seenCount, onClose, onSetStatus }: Pr
                 </button>
                 <button
                   type="button"
-                  className={`audio-btn ${playing === 'us' ? 'playing' : ''}`}
+                  className={`audio-btn ${activePlaying === 'us' ? 'playing' : ''}`}
                   onClick={() => handlePlay('us')}
                   aria-label="美式发音"
                 >

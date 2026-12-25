@@ -1,5 +1,6 @@
 import {
   DEFAULT_SETTINGS,
+  type BookCategory,
   type BookRecord,
   type BookmarkRecord,
   type ChapterAnnotationRecord,
@@ -347,30 +348,124 @@ export async function recordReadingMinute(): Promise<ReadingStats> {
   return next;
 }
 
+// --- Book Categories ---
+const CATEGORIES_KV_KEY = 'book_categories';
+
+export async function loadCategories(): Promise<BookCategory[]> {
+  const db = await openDB();
+  const tx = db.transaction('kv', 'readonly');
+  const row = await reqToPromise(tx.objectStore('kv').get(CATEGORIES_KV_KEY));
+  const raw = Array.isArray(row?.value) ? (row.value as BookCategory[]) : [];
+  return [...raw]
+    .filter((c) => c && typeof c.id === 'string' && typeof c.name === 'string' && c.name.trim())
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+}
+
+export async function saveCategories(categories: BookCategory[]): Promise<BookCategory[]> {
+  const normalized = categories.map((c, idx) => ({
+    id: c.id,
+    name: c.name.trim(),
+    order: idx,
+  }));
+  const db = await openDB();
+  const tx = db.transaction('kv', 'readwrite');
+  tx.objectStore('kv').put({ key: CATEGORIES_KV_KEY, value: normalized });
+  await txDone(tx);
+  return normalized;
+}
+
+export async function deleteCategoryAndClearBooks(
+  categoryId: string
+): Promise<{ categories: BookCategory[]; books: BookRecord[] }> {
+  const db = await openDB();
+  const tx = db.transaction(['kv', 'books'], 'readwrite');
+  const kvStore = tx.objectStore('kv');
+  const bookStore = tx.objectStore('books');
+
+  const row = await reqToPromise(kvStore.get(CATEGORIES_KV_KEY));
+  const current = Array.isArray(row?.value) ? (row.value as BookCategory[]) : [];
+  const nextCategories = current
+    .filter((c) => c.id !== categoryId)
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((c, idx) => ({ ...c, order: idx }));
+  kvStore.put({ key: CATEGORIES_KV_KEY, value: nextCategories });
+
+  const allBooks = (await reqToPromise(bookStore.getAll())) as BookRecord[];
+  const nextBooks: BookRecord[] = [];
+  for (const b of allBooks) {
+    if (b.categoryId === categoryId) {
+      const updated: BookRecord = { ...b };
+      delete updated.categoryId;
+      bookStore.put(updated);
+      nextBooks.push(updated);
+    } else {
+      nextBooks.push(b);
+    }
+  }
+
+  await txDone(tx);
+  nextBooks.sort((a, b) => b.lastReadAt - a.lastReadAt);
+  return { categories: nextCategories, books: nextBooks };
+}
+
+export async function updateBookCategory(
+  bookId: string,
+  categoryId: string | undefined
+): Promise<BookRecord | undefined> {
+  const db = await openDB();
+  const tx = db.transaction('books', 'readwrite');
+  const store = tx.objectStore('books');
+  const existing = (await reqToPromise(store.get(bookId))) as BookRecord | undefined;
+  if (!existing) {
+    await txDone(tx);
+    return undefined;
+  }
+  const updated: BookRecord = { ...existing };
+  if (categoryId) {
+    updated.categoryId = categoryId;
+  } else {
+    delete updated.categoryId;
+  }
+  store.put(updated);
+  await txDone(tx);
+  return updated;
+}
+
 // --- Progress Backup Export / Import ---
 export interface ProgressBackup {
   format: 'lexiread-progress-v1';
   exportedAt: string;
   mastery: WordMasteryRecord[];
-  bookPositions: { title: string; currentSeq: number; scrollY: number }[];
+  categories?: BookCategory[];
+  bookPositions: {
+    id?: string;
+    title: string;
+    currentSeq: number;
+    scrollY: number;
+    categoryId?: string;
+  }[];
   settings?: Partial<ReaderSettings>;
 }
 
 export async function exportProgressBackup(): Promise<ProgressBackup> {
-  const [books, masteryMap, settings] = await Promise.all([
+  const [books, masteryMap, settings, categories] = await Promise.all([
     listBooks(),
     getAllMastery(),
     loadSettings(),
+    loadCategories(),
   ]);
   const { apiKey: _omitKey, mineruApiKey: _omitMineru, ...safeSettings } = settings;
   return {
     format: 'lexiread-progress-v1',
     exportedAt: new Date().toISOString(),
     mastery: Object.values(masteryMap),
+    categories,
     bookPositions: books.map((b) => ({
+      id: b.id,
       title: b.title,
       currentSeq: b.currentSeq,
       scrollY: b.scrollY,
+      ...(b.categoryId ? { categoryId: b.categoryId } : {}),
     })),
     settings: safeSettings,
   };
@@ -402,13 +497,49 @@ export async function importProgressBackup(
   }
   await saveMasteryBatch(merged);
 
+  // Merge custom bookshelf categories if present in backup
+  const curCategories = await loadCategories();
+  const mergedCategories = [...curCategories];
+  const categoryIdMap = new Map<string, string>();
+  if (Array.isArray(raw.categories) && raw.categories.length > 0) {
+    for (const inc of raw.categories) {
+      const name = (inc?.name || '').trim();
+      if (!inc?.id || !name) continue;
+      const byId = mergedCategories.find((c) => c.id === inc.id);
+      if (byId) {
+        categoryIdMap.set(inc.id, byId.id);
+        continue;
+      }
+      const byName = mergedCategories.find((c) => c.name === name);
+      if (byName) {
+        categoryIdMap.set(inc.id, byName.id);
+        continue;
+      }
+      mergedCategories.push({ id: inc.id, name, order: mergedCategories.length });
+      categoryIdMap.set(inc.id, inc.id);
+    }
+    await saveCategories(mergedCategories);
+  }
+  const validCategoryIds = new Set(mergedCategories.map((c) => c.id));
+
   let booksUpdated = 0;
   if (Array.isArray(raw.bookPositions) && raw.bookPositions.length > 0) {
     const books = await listBooks();
     for (const pos of raw.bookPositions) {
-      const b = books.find((x) => x.title === pos.title);
-      if (b && pos.currentSeq > b.currentSeq) {
-        await saveBook({ ...b, currentSeq: Math.min(pos.currentSeq, b.chapterCount), scrollY: pos.scrollY || 0 });
+      const b = (pos.id ? books.find((x) => x.id === pos.id) : undefined) || books.find((x) => x.title === pos.title);
+      if (!b) continue;
+      const candidateCatId = pos.categoryId ? categoryIdMap.get(pos.categoryId) || pos.categoryId : undefined;
+      const mappedCatId = candidateCatId && validCategoryIds.has(candidateCatId) ? candidateCatId : undefined;
+      const shouldAdvanceProgress = pos.currentSeq > b.currentSeq;
+      const shouldRestoreCategory = Boolean(mappedCatId && !b.categoryId);
+      if (shouldAdvanceProgress || shouldRestoreCategory) {
+        await saveBook({
+          ...b,
+          ...(shouldAdvanceProgress
+            ? { currentSeq: Math.min(pos.currentSeq, b.chapterCount), scrollY: pos.scrollY || 0 }
+            : {}),
+          ...(shouldRestoreCategory ? { categoryId: mappedCatId } : {}),
+        });
         booksUpdated++;
       }
     }

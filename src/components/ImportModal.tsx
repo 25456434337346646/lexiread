@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Cloud, FileText, Sparkles, X } from 'lucide-react';
+import { useBackHandler } from '../lib/backHandler';
 import {
   TXT_REGEX_PRESETS,
   buildBookFromDrafts,
@@ -119,6 +120,21 @@ export function ImportModal({
     });
   }, [task?.kind, txtRaw, txtMode, customRegex, chunkChars]);
 
+  const handleClose = () => {
+    if (busyMsg) {
+      abortRef.current?.abort();
+      return;
+    }
+    onClose();
+  };
+
+  useBackHandler(Boolean(task), () => {
+    if (busyMsg) {
+      abortRef.current?.abort();
+    }
+    onClose();
+  });
+
   if (!task) return null;
 
   const handleConfirmTxt = async () => {
@@ -224,14 +240,6 @@ export function ImportModal({
     } finally {
       setBusyMsg('');
     }
-  };
-
-  const handleClose = () => {
-    if (busyMsg) {
-      abortRef.current?.abort();
-      return;
-    }
-    onClose();
   };
 
   return (

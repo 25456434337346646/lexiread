@@ -4,9 +4,16 @@ export type PageMarginMode = 'narrow' | 'normal' | 'wide';
 export type InlineDisplayMode = 'replace' | 'paren' | 'chinese';
 export type MasteryStatus = 'unseen' | 'learning' | 'starred' | 'mastered';
 export type AccentType = 'uk' | 'us';
+export type AutoPronounceMode = 'off' | 'uk' | 'us';
 export type ApiProtocol = 'responses' | 'chat';
 export type VocabTierFilter = 'all' | 'core' | 'advanced';
 export type BookFormat = 'epub' | 'txt' | 'md' | 'docx' | 'html' | 'pdf' | 'paste' | 'bundle';
+
+export interface BookCategory {
+  id: string;
+  name: string;
+  order: number;
+}
 
 export interface Paragraph {
   pid: number;
@@ -71,6 +78,7 @@ export interface BookRecord {
   author: string;
   coverDataUrl?: string;
   format?: BookFormat;
+  categoryId?: string;
   chapterCount: number;
   toc: TocItem[];
   source: 'epub' | 'local-novel';
@@ -124,6 +132,7 @@ export interface ReaderSettings {
   autoAnnotate: boolean;
   lookaheadCount: number; // 1..4
   targetWordsPerChapter: number; // 6..50
+  autoPronounce: AutoPronounceMode;
   apiProtocol: ApiProtocol;
   apiBaseUrl: string;
   apiKey: string;
@@ -146,6 +155,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   autoAnnotate: true,
   lookaheadCount: 2,
   targetWordsPerChapter: 14,
+  autoPronounce: 'off',
   apiProtocol: (env.VITE_DEFAULT_API_PROTOCOL === 'responses' ? 'responses' : 'chat') as ApiProtocol,
   apiBaseUrl: env.VITE_DEFAULT_API_BASE_URL || 'https://api.openai.com/v1',
   apiKey: env.VITE_DEFAULT_API_KEY || '',

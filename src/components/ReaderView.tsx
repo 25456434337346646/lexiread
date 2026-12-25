@@ -21,7 +21,8 @@ import {
   X,
 } from 'lucide-react';
 import { addMoreAnnotationsToChapter, annotateChapterOnDemand } from '../lib/annotator';
-import { playPronunciation } from '../lib/audio';
+import { playPronunciation, stopPronunciation } from '../lib/audio';
+import { useBackHandler } from '../lib/backHandler';
 import {
   deleteBookmark,
   exportBookAsMarkdown,
@@ -36,6 +37,7 @@ import {
   type BookSearchHit,
 } from '../lib/db';
 import type {
+  AccentType,
   BookRecord,
   BookmarkRecord,
   ChapterRecord,
@@ -116,6 +118,7 @@ export function ReaderView({
   const [enrichSheetOpen, setEnrichSheetOpen] = useState(false);
   const [addWordsCount, setAddWordsCount] = useState(10);
   const [activeWord, setActiveWord] = useState<VocabAnnotation | null>(null);
+  const [autoPlayingAccent, setAutoPlayingAccent] = useState<AccentType | null>(null);
   const [playingCardKey, setPlayingCardKey] = useState<string | null>(null);
   const [prefetchProgress, setPrefetchProgress] = useState<{ done: number; total: number } | null>(null);
 
@@ -124,9 +127,26 @@ export function ReaderView({
   const pendingPidRef = useRef<number | null>(null);
   const exposedSeqsRef = useRef<Set<number>>(new Set());
   const prefetchCancelRef = useRef(false);
+  const autoPlaySeqRef = useRef(0);
   const currentTocRowRef = useRef<HTMLButtonElement | null>(null);
   const masteryRef = useRef(masteryMap);
   masteryRef.current = masteryMap;
+
+  const handleCloseWordSheet = useCallback(() => {
+    autoPlaySeqRef.current += 1;
+    setAutoPlayingAccent(null);
+    stopPronunciation();
+    setActiveWord(null);
+  }, []);
+
+  useBackHandler(drawerOpen, () => setDrawerOpen(false));
+  useBackHandler(enrichSheetOpen, () => setEnrichSheetOpen(false));
+
+  useEffect(() => {
+    return () => {
+      stopPronunciation();
+    };
+  }, []);
 
   const currentTocItem = useMemo(() => book.toc.find((t) => t.seq === seq), [book.toc, seq]);
   const scrubTocItem = useMemo(
@@ -217,7 +237,7 @@ export function ReaderView({
     setAnnotError('');
     setAnnotatingMsg('');
     setAnnotNotice('');
-    setActiveWord(null);
+    handleCloseWordSheet();
 
     (async () => {
       const fetched = await fetchChapterContent(seq);
@@ -576,11 +596,28 @@ export function ReaderView({
     onUpdateSettings({ ...settings, displayMode: mode });
   };
 
-  const handleWordClick = (e: React.MouseEvent, a: VocabAnnotation) => {
-    e.stopPropagation();
+  const openWordCard = (a: VocabAnnotation, recordTap: boolean) => {
     setChromeVisible(false);
     setActiveWord(a);
-    onRecordWordTap(a, book.title, chapter?.title || `第 ${seq} 章`, seq);
+    if (recordTap) {
+      onRecordWordTap(a, book.title, chapter?.title || `第 ${seq} 章`, seq);
+    }
+    if (settings.autoPronounce !== 'off') {
+      const accent = settings.autoPronounce;
+      autoPlaySeqRef.current += 1;
+      const token = autoPlaySeqRef.current;
+      setAutoPlayingAccent(accent);
+      playPronunciation(a.lemma, accent).finally(() => {
+        if (autoPlaySeqRef.current === token) {
+          setAutoPlayingAccent(null);
+        }
+      });
+    }
+  };
+
+  const handleWordClick = (e: React.MouseEvent, a: VocabAnnotation) => {
+    e.stopPropagation();
+    openWordCard(a, true);
   };
 
   const playDigestAudio = async (word: string, accent: 'uk' | 'us') => {
@@ -851,7 +888,7 @@ export function ReaderView({
                       className={`digest-card ${st === 'mastered' ? 'mastered' : ''}`}
                     >
                       <div className="digest-top">
-                        <div className="digest-word-group" onClick={() => setActiveWord(a)}>
+                        <div className="digest-word-group" onClick={() => openWordCard(a, false)}>
                           <span className="digest-word">{a.lemma}</span>
                           {a.phonetic && <span className="digest-phon">/{a.phonetic}/</span>}
                           <span className="tag-chip">{a.tier_label}</span>
@@ -1154,7 +1191,8 @@ export function ReaderView({
         annot={activeWord}
         status={activeWord ? masteryMap[activeWord.lemma]?.status || 'unseen' : 'unseen'}
         seenCount={activeWord ? masteryMap[activeWord.lemma]?.seenCount || 1 : 1}
-        onClose={() => setActiveWord(null)}
+        externalPlaying={autoPlayingAccent}
+        onClose={handleCloseWordSheet}
         onSetStatus={(lemma, next) => onSetWordStatus(lemma, next, activeWord || undefined, chapter?.title, seq)}
       />
 
